@@ -17,10 +17,15 @@ const previous=structuredClone(manifest);
 delete previous.applications.zotero.update_url;
 assert.deepEqual(requiredFields(previous),['applications.zotero.update_url not provided']);
 assert.deepEqual(manifest,source);
-assert.equal(target.update_url,'https://raw.githubusercontent.com/Cacpln3580/word-farm/68367587134f43c07218cf2d14f12ea226cf4f36/zotero/updates.json');
+assert.equal(target.update_url,'https://raw.githubusercontent.com/Cacpln3580/word-farm-zotero/main/updates.json');
 const feed=JSON.parse(fs.readFileSync('updates.json','utf8'));
-assert.deepEqual(feed.addons[target.id].updates,[]);
-console.log('PASS Zotero 10.0.11 required fields and pinned empty update manifest');
+assert(Array.isArray(feed.addons[target.id].updates));
+for(const update of feed.addons[target.id].updates){
+ assert.match(update.version,/^\d+\.\d+\.\d+$/);
+ assert.equal(update.update_link,`https://github.com/Cacpln3580/word-farm-zotero/releases/download/v${update.version}/word-farm-${update.version}.xpi`);
+ assert.match(update.update_hash,/^sha256:[a-f0-9]{64}$/);
+}
+console.log('PASS Zotero 10.0.11 required fields and standalone update manifest');
 assert.equal(target.id,'reader@word-farm.local');
 assert.equal(target.strict_min_version,'7.0');
 assert.equal(target.strict_max_version,'10.*');
@@ -53,9 +58,12 @@ assert(!fs.existsSync(dir+'/dict'));
  });
  await p.evaluate(()=>{
   window.PathUtils={join:(...a)=>a.join('/'),profileDir:'test'};
-  window.IOUtils={exists:()=>!!window.saved,readJSON:()=>structuredClone(window.saved),
+  window.IOUtils={exists:path=>{if(path!=='test/word-farm-reader.json')throw Error('Profile changed');return !!window.saved},readJSON:()=>structuredClone(window.saved),
    writeJSON:(path,d)=>{if(window.fail)throw Error();window.saved=structuredClone(d)},
    writeUTF8:(path,data)=>window.txt=data};
+  // Imported profile from the previously packaged 0.1.3, before this
+  // project had its own repository.
+  window.saved={version:1,current:0,auto:true,books:[{name:'阅读生词',words:{legacy:'旧词'}}]};
   const menu=document.createElement('div');menu.id='menu_ToolsPopup';menu.hidden=true;document.body.append(menu);
   document.createXULElement=name=>document.createElement(name);
   window.Zotero={getMainWindow:()=>window.noMain?null:window,getMainWindows:()=>[window],Reader:{
@@ -122,7 +130,7 @@ assert(!fs.existsSync(dir+'/dict'));
  await p.locator('summary').click();await input.fill('存款');await p.getByText('收藏',{exact:true}).click();await p.getByText(/已收进科研英语/).waitFor();
  await p.evaluate(()=>exportBook(saved.books[1]));
  assert.equal(await p.evaluate(()=>txt),'deposit\t存款\n');
- assert.deepEqual(await p.evaluate(()=>saved.books.map(b=>b.words)),[{deposit:'沉积物'},{deposit:'存款'}]);
+ assert.deepEqual(await p.evaluate(()=>saved.books.map(b=>b.words)),[{legacy:'旧词',deposit:'沉积物'},{deposit:'存款'}]);
  await p.evaluate(()=>{for(const s of ['A sentence','', 'a'.repeat(90)])pick(s)});
  assert.equal(await input.count(),0);
  await p.evaluate(()=>{window.original=dictionaryParts.slice();dictionaryParts.fill(()=>'{');buckets.clear();pick('unknown')});

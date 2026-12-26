@@ -1,4 +1,4 @@
-// Built after reader/lookup.js spelling, extras and guesses by build.py.
+// Built after src/morphology.js spelling, extras and guesses by build.py.
 const science = {
  sketch:['示意图、草图'], equation:['方程式、等式'], deposit:['沉积物','存款'], 'two-phase':['两相的'],
  flux:['通量'], conduction:['传导'], convection:['对流'], diffusion:['扩散'],
