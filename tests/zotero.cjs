@@ -245,5 +245,66 @@ assert(!fs.existsSync(dir+'/dict'));
  assert.equal(book.skipped,0);
  assert.equal(book.entries[0].en,'deposit');
  assert.equal(book.entries[0].zh,'存款');
+
+ // Regression: 0.1.5 appended an empty root and attempted to create a
+ // cross-compartment observer before starting the lookup.
+ await p.evaluate(async()=>{
+  await startup({id:'test'});
+  window.deny=()=>{throw new DOMException('Blocked by host','SecurityError')};
+  window.withoutObserver=(word,partial=false)=>{
+   const Original=window.MutationObserver;
+   try{
+    window.MutationObserver=partial?class extends Original{
+     observe(node,opts){super.observe(node,opts);deny()}
+    }:class{constructor(){deny()}};
+    pick(word);
+   }finally{window.MutationObserver=Original}
+  };
+  withoutObserver('Sketch');
+ });
+ await collapse.waitFor();
+ assert.match(await p.locator('.wf-reader').innerText(),/示意图/);
+ assert(await bounds());
+ await p.evaluate(()=>withoutObserver('flux',true));await collapse.waitFor();
+ await p.keyboard.press('Enter');
+ await p.getByText(/已收进科研英语/).waitFor();
+ assert.equal(await p.evaluate(()=>saved.books[1].words.flux),'通量');
+ await p.evaluate(()=>{withoutObserver('heat');document.querySelector('#popup').replaceChildren()});
+ await p.keyboard.press('Enter');
+ assert.equal(await p.evaluate(()=>shortcuts.size),0);
+ assert.equal(await count(),initial+3);
+ // Simulate a reader where registration of all keyboard listeners is denied.
+ await p.evaluate(()=>{
+  const original=EventTarget.prototype.addEventListener;
+  try{
+   EventTarget.prototype.addEventListener=function(type,...args){
+    if((this===window||this===document)&&type==='keydown')deny();
+    return original.call(this,type,...args);
+   };
+   pick('water');
+  }finally{EventTarget.prototype.addEventListener=original}
+ });
+ await collapse.waitFor();
+ const save=p.locator('[data-wf-save]');
+ assert.equal(await save.innerText(),'收藏');
+ await p.keyboard.press('Enter');assert.equal(await count(),initial+3);
+ await save.click();await p.getByText(/已收进科研英语/).waitFor();
+ assert.equal(await count(),initial+4);
+ // If the host rejects a control, leave plain text and retry in the same card.
+ await p.evaluate(()=>{
+  const original=document.createElementNS;
+  document.createElementNS=function(ns,name,...args){
+   if(name==='select'){document.createElementNS=original;deny()}
+   return original.call(this,ns,name,...args);
+  };
+  pick('Sketch');
+ });
+ await p.getByText('重试词卡').waitFor();
+ assert.match(await p.locator('.wf-reader').innerText(),/示意图/);
+ await p.getByText('重试词卡').click();await collapse.waitFor();
+ await p.evaluate(()=>shutdown());
+ assert.equal(await p.evaluate(()=>shortcuts.size),0);
+ console.log('PASS observer denied, partial registration, click-only fallback, plain text and retry');
+
  }finally{await b.close();fs.rmSync(dir,{recursive:true,force:true})}
 })().catch(e=>{console.error(e);process.exitCode=1});

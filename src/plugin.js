@@ -118,39 +118,61 @@ function unbind(doc){
 }
 function bindSave(doc,root){
  unbind(doc);
- const win=doc.defaultView;
- if(!win||!root.isConnected)return;
- const targets=[win];
- const frame=doc.activeElement;
- if(frame?.localName==='iframe'&&frame.contentWindow)targets.push(frame.contentWindow);
+ if(!root.isConnected)return;
+ const targets=[];
+ let observer;
+ // Some reader compartments expose DOM nodes but restrict Window APIs.
+ // A missing frame or observer must not cancel the card or other listeners.
+ function listen(target){
+  if(!target)return;
+  target.addEventListener('keydown',keydown,true);
+  targets.push(target);
+ }
  function keydown(e){
-  if(!enabled||!root.isConnected||cards.get(doc)!==root){unbind(doc);return}
+  if(!enabled||!root.isConnected||cards.get(doc)!==root){dispose();return}
   if(e.key!=='Enter'||e.defaultPrevented||e.repeat||e.isComposing||e.keyCode===229||
      e.altKey||e.ctrlKey||e.metaKey||e.shiftKey||doc.hidden)return;
   // Let native buttons, annotation editors and other plugins handle their keys.
   const target=e.target;
   if(target?.isContentEditable||target?.closest?.('input,textarea,select,button,summary,a[href],[role="button"],[role="menuitem"],[role="textbox"],[role="combobox"],[contenteditable="true"]'))return;
   const save=root.querySelector('[data-wf-save]');
-  if(!save||save.disabled||!root.getClientRects().length||win.getComputedStyle(root).visibility!=='visible')return;
+  if(!save||save.disabled||!root.getClientRects().length||root.checkVisibility?.({visibilityProperty:true})===false)return;
   e.preventDefault();
   e.stopPropagation();
   save.click();
  }
  function dispose(){
+  if(shortcuts.get(doc)!==dispose)return;
   shortcuts.delete(doc);
-  observer.disconnect();
-  win.removeEventListener('pagehide',dispose);
+  try{observer?.disconnect()}catch{/* Reader already closed */}
   for(const target of targets){
-   try{target.removeEventListener('keydown',keydown,true)}catch{/* Frame already closed */}
+   try{
+    target.removeEventListener('keydown',keydown,true);
+    target.removeEventListener('pagehide',dispose);
+   }catch{/* Frame already closed */}
   }
  }
- // Observe only the popup's parent chain, not the changing PDF text layer.
- const observer=new win.MutationObserver(()=>{if(!root.isConnected)dispose()});
- for(let n=root.parentNode;n;n=n.parentNode)observer.observe(n,{childList:true});
+ try{
+  const win=doc.defaultView;
+  if(!win)return; // Detached or synthetic document
+  listen(win);
+ }catch{/* Fall back to the reader document */}
+ if(!targets.length)try{listen(doc)}catch{/* Click-only card */}
+ try{
+  const frame=doc.activeElement;
+  if(frame?.localName==='iframe')listen(frame.contentWindow);
+ }catch{/* The focused PDF frame may be inaccessible */}
+ if(!targets.length)return;
  shortcuts.set(doc,dispose);
- win.addEventListener('pagehide',dispose);
- for(const target of targets){
-  try{target.addEventListener('keydown',keydown,true)}catch{/* Inaccessible embedded view */}
+ try{targets[0].addEventListener('pagehide',dispose)}catch{/* Optional cleanup */}
+ // Observe just the menu's parent chain. Without an observer, cleanup also
+ // runs on the next selection, a detached card's next key, pagehide or shutdown.
+ try{
+  observer=new doc.defaultView.MutationObserver(()=>{if(!root.isConnected)dispose()});
+  for(let n=root.parentNode;n;n=n.parentNode)observer.observe(n,{childList:true});
+ }catch{
+  try{observer?.disconnect()}catch{/* Partial registration */}
+  observer=null;
  }
 }
 function card(doc,append,word){
@@ -163,12 +185,19 @@ function card(doc,append,word){
  for(const type of ['mousedown','pointerdown','click','keydown'])root.addEventListener(type,e=>{if(e.key!=='Escape')e.stopPropagation()});
  for(const ref of visible)if(!ref.deref()?.isConnected)visible.delete(ref);
  visible.add(new WeakRef(root));
+ root.textContent=word+' …';
  append(root);
- if(!append.manual)bindSave(doc,root);
  let request=0;
  const alive=()=>enabled&&cards.get(doc)===root;
- async function show(manual=false){
+ function show(manual=false){
   const id=++request;
+  loadCard(id,manual).catch(()=>{
+   if(!alive()||id!==request)return;
+   root.textContent=word+' · 词卡加载失败';
+   button(root,'重试',()=>show(true));
+  });
+ }
+ async function loadCard(id,manual){
   root.replaceChildren();root.textContent='读取本机词本…';
   let data;
   try{await writes;data=await library()}catch{root.textContent='词本读取失败，已保护原文件';button(root,'重试',()=>show(manual));return}
@@ -180,6 +209,14 @@ function card(doc,append,word){
   let index=data.current,choice=rows.findIndex(r=>Object.hasOwn(data.books[index].words,r.key));
   function draw(){
    if(!alive()||id!==request)return;
+   try{render()}catch{
+    // Text-only fallback keeps the lookup useful if a host control fails.
+    const entry=rows.find(row=>row.senses.size);
+    root.textContent=word+' · '+(entry?[...entry.senses.keys()].join(' / '):'暂无释义');
+    button(root,'重试词卡',()=>show(true));
+   }
+  }
+  function render(){
    root.replaceChildren();
    const book=data.books[index],r=rows[choice],key=r.key;
    const old=Object.hasOwn(book.words,key)?book.words[key]:'';
@@ -245,7 +282,7 @@ function card(doc,append,word){
     catch{saving=false;books.disabled=false;refresh();status.textContent='保存失败，请重试'}
    });
    save.setAttribute('data-wf-save','');
-   if(!append.manual)save.title='按 Enter 收藏当前义项';
+   if(!append.manual&&shortcuts.has(doc))save.title='按 Enter 收藏当前义项';
    save.style.background=old?'#edf6ef':'#296348';
    save.style.color=old?'#234538':'#fff';
    const status=el(root,'div','','font-size:11px;color:#426553');
@@ -301,7 +338,7 @@ function card(doc,append,word){
     });
     save.disabled=changing||saving||!!old||!valid;
     save.textContent=old?'已收藏':'收藏';
-    if(!append.manual&&!old){
+    if(!append.manual&&shortcuts.has(doc)&&!old){
      const hint=el(save,'span',' ↵','margin-left:3px;opacity:.88');
      hint.setAttribute('aria-hidden','true');
     }
@@ -313,7 +350,12 @@ function card(doc,append,word){
   choice=Math.max(0,choice);draw();
  }
  cards.get(doc)?.remove();cards.set(doc,root);
- void show(append.manual);
+ // Schedule the lookup first. Shortcut setup is optional and may throw
+ // across Zotero sandbox boundaries. Never let it abort the popup callback.
+ show(append.manual);
+ if(!append.manual){
+  try{bindSave(doc,root)}catch{unbind(doc)}
+ }
 }
 function selection({doc,params,append}){
  const w=token(params?.annotation?.text);
