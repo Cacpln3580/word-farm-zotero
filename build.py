@@ -44,6 +44,7 @@ with TemporaryDirectory(dir=dist) as tmp:
         factories = ',\n'.join('()=>'+shard_literal(part) for part in parts)
         write('bootstrap.js', rules
               + 'const dictionaryParts = [\n' + factories + '\n];\n'
+              + (source / 'sync.js').read_text('utf8') + '\n'
               + (source / 'plugin.js').read_text('utf8'))
     with ZipFile(package) as check:
         if check.testzip() is not None:
