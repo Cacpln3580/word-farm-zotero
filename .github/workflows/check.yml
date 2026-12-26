@@ -1,0 +1,37 @@
+name: Plugin checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build XPI and test preview safeguards
+        run: |
+          python3 build.py
+          python3 tests/update.py
+          sha256sum dist/*.xpi
+      - name: Test offline dictionary, selection and storage
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          CHROMIUM="$(command -v google-chrome)" npm test
+      - name: Retain review build
+        uses: actions/upload-artifact@v4
+        with:
+          name: word-farm-zotero-test
+          path: dist/*.xpi
+          if-no-files-found: error
+          retention-days: 14
