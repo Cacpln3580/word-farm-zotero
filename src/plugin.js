@@ -62,7 +62,7 @@ async function library(){
  if(db)return db;
  if(!loading)loading=(async()=>{
   const {io,path}=storage();
-  db=await io.exists(path)?check(await io.readJSON(path)):{version:1,current:0,auto:true,books:[{name:'阅读生词',words:{}}]};
+  db=await io.exists(path)?check(await io.readJSON(path)):{version:1,current:0,auto:true,rich:true,books:[{name:'阅读生词',words:{}}]};
   return db;
  })().finally(()=>loading=null);
  return loading;
@@ -110,6 +110,49 @@ function select(parent,items,index=0){
  for(const label of items)el(n,'option',label);
  n.selectedIndex=index;return n;
 }
+// The selection popup lives in the reader UI, but PDF keyboard events
+// originate in its focused child frame and do not bubble to the parent.
+const shortcuts=new Map();
+function unbind(doc){
+ shortcuts.get(doc)?.();
+}
+function bindSave(doc,root){
+ unbind(doc);
+ const win=doc.defaultView;
+ if(!win||!root.isConnected)return;
+ const targets=[win];
+ const frame=doc.activeElement;
+ if(frame?.localName==='iframe'&&frame.contentWindow)targets.push(frame.contentWindow);
+ function keydown(e){
+  if(!enabled||!root.isConnected||cards.get(doc)!==root){unbind(doc);return}
+  if(e.key!=='Enter'||e.defaultPrevented||e.repeat||e.isComposing||e.keyCode===229||
+     e.altKey||e.ctrlKey||e.metaKey||e.shiftKey||doc.hidden)return;
+  // Let native buttons, annotation editors and other plugins handle their keys.
+  const target=e.target;
+  if(target?.isContentEditable||target?.closest?.('input,textarea,select,button,summary,a[href],[role="button"],[role="menuitem"],[role="textbox"],[role="combobox"],[contenteditable="true"]'))return;
+  const save=root.querySelector('[data-wf-save]');
+  if(!save||save.disabled||!root.getClientRects().length||win.getComputedStyle(root).visibility!=='visible')return;
+  e.preventDefault();
+  e.stopPropagation();
+  save.click();
+ }
+ function dispose(){
+  shortcuts.delete(doc);
+  observer.disconnect();
+  win.removeEventListener('pagehide',dispose);
+  for(const target of targets){
+   try{target.removeEventListener('keydown',keydown,true)}catch{/* Frame already closed */}
+  }
+ }
+ // Observe only the popup's parent chain, not the changing PDF text layer.
+ const observer=new win.MutationObserver(()=>{if(!root.isConnected)dispose()});
+ for(let n=root.parentNode;n;n=n.parentNode)observer.observe(n,{childList:true});
+ shortcuts.set(doc,dispose);
+ win.addEventListener('pagehide',dispose);
+ for(const target of targets){
+  try{target.addEventListener('keydown',keydown,true)}catch{/* Inaccessible embedded view */}
+ }
+}
 function card(doc,append,word){
  const root=doc.createElementNS('http://www.w3.org/1999/xhtml','div');
  root.className='wf-reader';
@@ -121,13 +164,14 @@ function card(doc,append,word){
  for(const ref of visible)if(!ref.deref()?.isConnected)visible.delete(ref);
  visible.add(new WeakRef(root));
  append(root);
+ if(!append.manual)bindSave(doc,root);
  let request=0;
  const alive=()=>enabled&&cards.get(doc)===root;
  async function show(manual=false){
   const id=++request;
   root.replaceChildren();root.textContent='读取本机词本…';
   let data;
-  try{data=await library()}catch{root.textContent='词本读取失败，已保护原文件';button(root,'重试',()=>show(manual));return}
+  try{await writes;data=await library()}catch{root.textContent='词本读取失败，已保护原文件';button(root,'重试',()=>show(manual));return}
   if(!alive()||id!==request)return;
   root.replaceChildren();
   if(!manual&&!data.auto){button(root,'查词',()=>show(true));return}
@@ -167,42 +211,78 @@ function card(doc,append,word){
    // original spelling too. Show the lemma as the source of that gloss.
    const lemma=rows.find(x=>x.senses.size);
    const senses=r.senses.size||!lemma?r.senses:[...lemma.senses].map(([v,src])=>[v,lemma.key+' · '+src]);
-   const options=[...(old?[[old,'本机词本']]:[]),...senses];
+   const options=[...(old?[[old,'本机词本']]:[]),...[...senses].filter(([v])=>v!==old)];
+   let rich=data.rich!==false,changing=false,saving=false;
    const gloss=el(root,'div','','margin:3px 0 5px;font-size:13px;font-weight:600;overflow-wrap:anywhere;white-space:normal');
    if(failed){
     el(root,'div','词典加载失败','color:#964620');
     button(root,'重新查词',()=>show(true));
    }else if(!options.length)el(root,'div','词典未收录');
+   const list=el(root,'div','','display:grid;min-width:0;gap:2px;margin:3px 0;max-height:min(15vh,156px);overflow:auto');
+   list.setAttribute('aria-label','可选释义');
    const bottom=line(root),books=select(bottom,data.books.map(b=>b.name),index);
    books.setAttribute('aria-label','收藏词本');
    async function change(name){
+    if(changing||saving)return;
     const selected=books.selectedIndex;
+    changing=true;books.disabled=true;save.disabled=true;
     try{
      data=await update(d=>{
       if(name&&!d.books.some(b=>b.name===name))d.books.push({name,words:{}});
       d.current=name?d.books.findIndex(b=>b.name===name):selected;
      });
      index=data.current;draw();
-    }catch{books.selectedIndex=index;status.textContent='保存失败，请重试'}
+    }catch{
+     changing=false;books.disabled=false;books.selectedIndex=index;
+     refresh();status.textContent='词本切换失败，请重试';
+    }
    }
    books.onchange=()=>change();
    const save=button(bottom,'收藏',async()=>{
-    save.disabled=true;
+    if(saving||changing||save.disabled)return;
+    saving=true;save.disabled=true;books.disabled=true;
     try{data=await add(index,key,input.value);draw()}
-    catch{save.disabled=false;status.textContent='保存失败，请重试'}
+    catch{saving=false;books.disabled=false;refresh();status.textContent='保存失败，请重试'}
    });
+   save.setAttribute('data-wf-save','');
+   if(!append.manual)save.title='按 Enter 收藏当前义项';
    save.style.background=old?'#edf6ef':'#296348';
    save.style.color=old?'#234538':'#fff';
    const status=el(root,'div','','font-size:11px;color:#426553');
+   status.setAttribute('role','status');
+   const controls=line(root);
+   const toggle=button(controls,'',async e=>{
+    if(e.detail)toggle.blur();
+    const previous=rich;
+    rich=!rich;toggle.disabled=true;renderMode();
+    const wanted=rich;
+    try{data=await update(d=>{d.rich=wanted})}
+    catch{rich=previous;renderMode();status.textContent='显示偏好保存失败，请重试'}
+    finally{toggle.disabled=false}
+   });
+   toggle.style.cssText+=';font-size:11px;background:transparent;border:0;padding:1px 0;color:#286049';
    const more=el(root,'details','','margin-top:3px');
-   el(more,'summary','更多释义与编辑','cursor:pointer;color:#386955;font-size:11px');
+   el(more,'summary','编辑释义 / 新建词本','cursor:pointer;color:#386955;font-size:11px');
    more.open=!options.length;
    const input=el(more,'input','','display:block;width:100%;min-width:0;max-width:100%;height:26px;background:white;border:1px solid #abc9b9;border-radius:4px;padding:4px;margin:3px 0');
    input.value=options[0]?.[0]||'';input.placeholder='填写中文释义';input.maxLength=300;
    input.setAttribute('aria-label','编辑中文释义');
-   for(const [sense,source] of options){
-    const pick=button(more,sense+' · '+source,()=>{input.value=sense;more.open=false;refresh()});
-    pick.style.cssText+=';display:block;white-space:normal;width:100%;text-align:left;margin:3px 0';
+   const picks=options.map(([sense,source])=>{
+    const pick=button(list,sense,e=>{
+     input.value=sense;refresh();
+     if(e.detail)pick.blur();
+    });
+    pick.title=source;
+    pick.style.cssText+=';display:block;min-width:0;white-space:normal;width:100%;text-align:left;padding:3px 5px;border-radius:4px;border:1px solid transparent';
+    return pick;
+   });
+   function renderMode(){
+    list.style.display=rich&&options.length?'grid':'none';
+    toggle.textContent=rich?'收起释义 ▴':'展开释义 ▾';
+    toggle.setAttribute('aria-expanded',String(rich));
+    toggle.title='下次查词沿用此显示方式';
+    controls.style.display=options.length?'flex':'none';
+    refresh();
    }
    button(more,'新建词本',()=>{
     const name=(Zotero.getMainWindow()||doc.defaultView).prompt('新建本机词本')?.trim().slice(0,40);
@@ -210,12 +290,25 @@ function card(doc,append,word){
    });
    function refresh(){
     const valid=/[\u3400-\u9fff]/.test(input.value)&&input.value.length<=300;
+    const chosen=options.findIndex(([v])=>v===input.value);
     gloss.textContent=input.value;
-    save.disabled=!!old||!valid;
+    gloss.style.display=rich&&chosen>=0?'none':'block';
+    picks.forEach((pick,i)=>{
+     const active=i===chosen;
+     pick.setAttribute('aria-pressed',String(active));
+     pick.style.background=active?'#d9ebdf':'transparent';
+     pick.style.fontWeight=active?'600':'400';
+    });
+    save.disabled=changing||saving||!!old||!valid;
     save.textContent=old?'已收藏':'收藏';
+    if(!append.manual&&!old){
+     const hint=el(save,'span',' ↵','margin-left:3px;opacity:.88');
+     hint.setAttribute('aria-hidden','true');
+    }
+    save.setAttribute('aria-label',old?'已收藏':'收藏');
     status.textContent=!valid?'请填中文释义（最多 300 字）':old?(old===input.value?'已收进'+book.name+' · 仅本机':'原义已保留，请换本另存'):'';
    }
-   input.oninput=refresh;refresh();
+   input.oninput=refresh;renderMode();
   }
   choice=Math.max(0,choice);draw();
  }
@@ -224,7 +317,7 @@ function card(doc,append,word){
 }
 function selection({doc,params,append}){
  const w=token(params?.annotation?.text);
- if(!w){cards.get(doc)?.remove();cards.delete(doc);return}
+ if(!w){unbind(doc);cards.get(doc)?.remove();cards.delete(doc);return}
  card(doc,append,w);
 }
 async function settings(win){
@@ -282,6 +375,7 @@ async function startup({id}){
 }
 async function shutdown(){
  enabled=false;
+ for(const dispose of [...shortcuts.values()])dispose();
  for(const ref of visible)ref.deref()?.remove();
  visible.clear();
  Zotero.Reader.unregisterEventListener('renderTextSelectionPopup',selection);

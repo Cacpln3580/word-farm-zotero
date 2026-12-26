@@ -33,7 +33,7 @@ assert(!fs.existsSync(dir+'/dict'));
 (async()=>{
  const b=await chromium.launch({executablePath:process.env.CHROMIUM||(fs.existsSync('/usr/bin/chromium')?'/usr/bin/chromium':undefined),args:['--enable-precise-memory-info']});
  try{
- const p=await b.newPage({viewport:{width:420,height:430}});
+ const p=await b.newPage({viewport:{width:350,height:660}});
  p.setDefaultTimeout(3000);
  p.on('pageerror',e=>{throw e});
  await p.setContent(`<style>
@@ -59,7 +59,7 @@ assert(!fs.existsSync(dir+'/dict'));
  await p.evaluate(()=>{
   window.PathUtils={join:(...a)=>a.join('/'),profileDir:'test'};
   window.IOUtils={exists:path=>{if(path!=='test/word-farm-reader.json')throw Error('Profile changed');return !!window.saved},readJSON:()=>structuredClone(window.saved),
-   writeJSON:(path,d)=>{if(window.fail)throw Error();window.saved=structuredClone(d)},
+   writeJSON:(path,d)=>{if(window.fail)throw Error();window.written=(window.written||0)+1;window.saved=structuredClone(d)},
    writeUTF8:(path,data)=>window.txt=data};
   // Imported profile from the previously packaged 0.1.3, before this
   // project had its own repository.
@@ -88,10 +88,14 @@ assert(!fs.existsSync(dir+'/dict'));
  assert(await bounds());
  await p.getByText('高亮',{exact:true}).click();assert.equal(await p.evaluate(()=>hits),1);
  await p.evaluate(()=>{window.noMain=false});
- if(process.env.SCREENSHOT)await p.screenshot({path:'docs/screens/zotero-contract.png'});
+ if(process.env.SCREENSHOT)await p.screenshot({path:'docs/screens/zotero-contract.png',clip:{x:0,y:0,width:310,height:435}});
  const first=await mem();
  assert.match(await p.locator('.wf-reader').innerText(),/示意图/);
  assert.match(await p.locator('.wf-reader').textContent(),/素描/);
+ const senses=p.locator('[aria-label="可选释义"] button');
+ assert(await senses.count()>1);
+ assert(await senses.nth(1).isVisible());
+ assert.equal(await senses.first().getAttribute('aria-pressed'),'true');
  const openHeight=(await p.locator('.wf-reader').boundingBox()).height;
  await p.getByLabel('收起词卡').click();
  assert((await p.locator('.wf-reader').boundingBox()).height<openHeight);
@@ -119,24 +123,82 @@ assert(!fs.existsSync(dir+'/dict'));
  await p.waitForFunction(()=>other.querySelector('input')?.value.includes('方程式'));
  assert.equal(await input.inputValue(),'沉积物');
  await p.evaluate(()=>window.fail=true);
- await p.getByText('收藏',{exact:true}).click();await p.getByText(/保存失败/).waitFor();
- await p.evaluate(()=>{window.fail=false;const n=[...document.querySelectorAll('button')].find(x=>x.textContent==='收藏');n.click();n.click()});
+ await p.getByRole('button',{name:'收藏',exact:true}).click();await p.getByText(/保存失败/).waitFor();
+ await p.evaluate(()=>{window.fail=false;const n=document.querySelector('[data-wf-save]');n.click();n.click()});
  await p.getByText(/已收进/).waitFor();
  await p.evaluate(async()=>{await shutdown();await startup({id:'test',rootURI:''});pick('deposits')});
  await p.getByText(/已收进/).waitFor();
  p.once('dialog',d=>d.accept('科研英语'));
- await p.locator('summary').click();await p.getByText('新建词本').click();
+ await p.locator('summary').click();await p.getByText('新建词本',{exact:true}).click();
  await p.waitForFunction(()=>window.saved.current===1);
- await p.locator('summary').click();await input.fill('存款');await p.getByText('收藏',{exact:true}).click();await p.getByText(/已收进科研英语/).waitFor();
+ await p.locator('summary').click();await input.fill('存款');await p.getByRole('button',{name:'收藏',exact:true}).click();await p.getByText(/已收进科研英语/).waitFor();
  await p.evaluate(()=>exportBook(saved.books[1]));
  assert.equal(await p.evaluate(()=>txt),'deposit\t存款\n');
  assert.deepEqual(await p.evaluate(()=>saved.books.map(b=>b.words)),[{legacy:'旧词',deposit:'沉积物'},{deposit:'存款'}]);
+ // No rich flag in the 0.1.3 profile. A collapsed preference survives a restart.
+ const restart=()=>p.evaluate(async()=>{await shutdown();await startup({id:'test'});pick('Sketch')});
+ const collapse=p.getByRole('button',{name:/收起释义/}),expand=p.getByRole('button',{name:/展开释义/});
+ await collapse.click();
+ await p.waitForFunction(()=>saved.rich===false);
+ await restart();await expand.waitFor();
+ assert(!await senses.first().isVisible());
+ assert.match(await p.locator('.wf-reader').innerText(),/示意图/);
+ await p.evaluate(()=>window.fail=true);
+ await expand.click();await p.getByText(/显示偏好保存失败/).waitFor();
+ assert(await expand.isVisible());
+ await p.evaluate(()=>window.fail=false);
+ await expand.click();await p.waitForFunction(()=>saved.rich===true);
+ await restart();await collapse.waitFor();
+ const count=()=>p.evaluate(()=>written);
+ const initial=await count();
+ await p.getByLabel('收起词卡').click();await p.keyboard.press('Enter');
+ assert.equal(await count(),initial);
+ // Real key presses in the focused child document, as with a PDF selection.
+ await p.evaluate(()=>{
+  const frame=document.createElement('iframe');frame.id='pdf';document.body.append(frame);
+  frame.contentDocument.body.innerHTML='<p>Sketch</p>';
+  frame.contentWindow.focus();pick('Sketch');
+ });
+ await collapse.waitFor();
+ assert.equal(await p.evaluate(()=>document.activeElement.id),'pdf');
+ await p.keyboard.press('Shift+Enter');
+ await p.evaluate(()=>{
+  const child=document.querySelector('#pdf').contentDocument;
+  for(const init of [{repeat:true},{isComposing:true}]){
+   child.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,...init}));
+  }
+ });
+ assert.equal(await count(),initial);
+ await p.keyboard.press('Enter');
+ await p.getByText(/已收进科研英语/).waitFor();
+ await p.keyboard.press('Enter');
+ assert.equal(await count(),initial+1);
+ assert.equal(await p.evaluate(()=>saved.books[1].words.sketch),'示意图、草图');
+ await p.evaluate(()=>{document.querySelector('#pdf').remove();pick('equations')});
+ await collapse.waitFor();
+ await p.locator('summary').click();await input.press('Enter');
+ await p.locator('#toggle button').first().press('Enter');
+ assert.equal(await p.evaluate(()=>hits),2);
+ assert.equal(await count(),initial+1);
+ await p.locator('summary').click();
+ const alternate=await senses.nth(1).textContent();
+ await senses.nth(1).click();await p.keyboard.press('Enter');
+ await p.getByText(/已收进科研英语/).waitFor();
+ assert.equal(await p.evaluate(()=>saved.books[1].words.equation),alternate);
+ assert.equal(await count(),initial+2);
+ await p.evaluate(()=>{pick('water');pick('flux')});await collapse.waitFor();
+ await p.evaluate(()=>document.querySelector('#popup').replaceChildren());
+ await p.waitForFunction(()=>shortcuts.size===0);
+ await p.keyboard.press('Enter');
+ assert.equal(await count(),initial+2);
+ console.log('PASS rich default, persisted modes, recovery, PDF frame Enter, selected sense, guards and cleanup');
  await p.evaluate(()=>{for(const s of ['A sentence','', 'a'.repeat(90)])pick(s)});
  assert.equal(await input.count(),0);
  await p.evaluate(()=>{window.original=dictionaryParts.slice();dictionaryParts.fill(()=>'{');buckets.clear();pick('unknown')});
  await p.getByText('词典加载失败').waitFor();
  await p.evaluate(()=>{dictionaryParts.splice(0,dictionaryParts.length,...original);delete window.original;pick('zzlabterm')});
  await p.getByText('词典未收录').waitFor();
+ await p.keyboard.press('Enter');assert.equal(await count(),initial+2);
  const result=await p.evaluate(async()=>{
   const words="equations deposits heat transfer two-phase nanofluid convection graphene coefficient pressure analysis data velocity laminar turbulent water adsorption shear entropy enthalpy".split(' ');
   const ms=[];
@@ -165,7 +227,11 @@ assert(!fs.existsSync(dir+'/dict'));
  await field.fill('equations');await field.press('Enter');
  const definition=panel.locator('.wf-reader input');
  await definition.waitFor({state:'attached'});
- assert.match(await definition.inputValue(),/方程式/);
+ // User's saved meaning takes priority over the first dictionary gloss.
+ assert.equal(await definition.inputValue(),alternate);
+ assert.match(await panel.locator('[aria-label="可选释义"]').innerText(),/方程式/);
+ assert.equal(await p.evaluate(()=>shortcuts.size),0);
+ assert.equal(await count(),initial+2);
  await p.evaluate(()=>shutdown());
  assert.equal(await panel.count(),0);
  assert.equal(await tools.count(),0);
