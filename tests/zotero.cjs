@@ -28,7 +28,7 @@ for(const update of feed.addons[target.id].updates){
 console.log('PASS Zotero 10.0.11 required fields and standalone update manifest');
 assert.equal(target.id,'reader@word-farm.local');
 assert.equal(target.strict_min_version,'7.0');
-assert.equal(target.strict_max_version,'10.*');
+assert.equal(target.strict_max_version,'11.*');
 assert(!fs.existsSync(dir+'/dict'));
 (async()=>{
  const b=await chromium.launch({executablePath:process.env.CHROMIUM||(fs.existsSync('/usr/bin/chromium')?'/usr/bin/chromium':undefined),args:['--enable-precise-memory-info']});
@@ -101,7 +101,7 @@ assert(!fs.existsSync(dir+'/dict'));
  assert((await p.locator('.wf-reader').boundingBox()).height<openHeight);
  await p.getByText('查词 · sketch').click();
  assert.match(await input.inputValue(),/草图/);
- for(const [width,scale] of [[198,1.5],[168,1],[198,2]]){
+ for(const [width,scale] of [168,198].flatMap(w=>[1,1.5,2].map(z=>[w,z]))){
   await p.evaluate(([w,z])=>{const m=document.querySelector('#menu');m.style.width=w+'px';m.style.zoom=z},[width,scale]);
   assert(await bounds());
   await p.locator('summary').click();assert(await bounds());
@@ -239,7 +239,7 @@ assert(!fs.existsSync(dir+'/dict'));
  const all=await p.evaluate(()=>dictionaryParts.reduce((n,part)=>n+Object.keys(JSON.parse(part())).length,0));
  assert.equal(all,86179);
  console.log('PASS 86179 entries without URL reads, Sketch, narrow menus, siblings, zoom and controls');
- console.log('PASS packaged manifest 7–10, standalone storage, menu lookup and cleanup');
+ console.log('PASS packaged manifest 7–11, standalone storage, menu lookup and cleanup');
  const txt=await p.evaluate(()=>window.txt);
  const book=require('./web-import.cjs')(txt);
  assert.equal(book.skipped,0);
@@ -306,5 +306,38 @@ assert(!fs.existsSync(dir+'/dict'));
  assert.equal(await p.evaluate(()=>shortcuts.size),0);
  console.log('PASS observer denied, partial registration, click-only fallback, plain text and retry');
 
+ await p.evaluate(()=>startup({id:'test'}));
+ const terms={'Heat  Flux,':'热流密度','heat transfer':'传热','thermal conductivity':'热导率','Nusselt number':'努塞尔数','boundary layer':'边界层','pressure\ndrop':'压降','buoyancy‑driven':'浮力驱动的',microchannel:'微通道',scale:'水垢',fouling:'结垢','fouling resistance':'污垢热阻',deposit:'沉积物',CFD:'计算流体力学','finite volume method':'有限体积法','Boussinesq approximation':'布辛涅斯克近似',convergence:'收敛'};
+ await p.evaluate(async()=>{await update(d=>{d.current=0})});
+ for(const [term,expected] of Object.entries(terms)){
+  await p.evaluate(t=>pick(t),term);
+  assert.equal(await input.inputValue(),expected,term);
+ }
+ await p.evaluate(()=>pick('Heat  Flux,'));
+ await p.getByLabel('收藏词本').selectOption({label:'科研英语'});
+ await p.waitForFunction(()=>saved.current===1);
+ if(process.env.SCREENSHOT)await p.locator('#menu').screenshot({path:'docs/screens/terms.png'});
+ await p.locator('summary').click();await input.fill('壁面热流密度');
+ await p.locator('[data-wf-save]').click();await p.getByText(/已收进科研英语/).waitFor();
+ await p.evaluate(async()=>{await shutdown();await startup({id:'test'});pick('HEAT FLUX')});
+ assert.equal(await input.inputValue(),'壁面热流密度');
+ assert(await p.locator('[data-wf-save]').isDisabled());
+ await p.evaluate(()=>exportBook(saved.books[1]));
+ const parsed=require('./web-import.cjs')(await p.evaluate(()=>txt));
+ assert.deepEqual(parsed.entries.filter(x=>x.en==='heat flux'),[{en:'heat flux',zh:'壁面热流密度'}]);
+ assert.equal(await p.evaluate(()=>saved.books[0].words.legacy),'旧词');
+ for(const term of ['unknown research phrase','This is a long sentence about heat.', 'x'.repeat(200),'']){
+  await p.evaluate(t=>{document.querySelector('#popup').replaceChildren();pick(t)},term);
+  assert.equal(await input.count(),0);
+ }
+ await p.getByText('手动查词',{exact:true}).click();
+ await field.fill('unknown research phrase');await field.press('Enter');
+ await definition.fill('自定义科研短语');await panel.locator('[data-wf-save]').click();
+ await p.waitForFunction(()=>saved.books[1].words['unknown research phrase']);
+ await p.evaluate(async()=>{await shutdown();saved.books[0].words['broken 123']='异常';await startup({id:'test'});pick('Sketch')});
+ await p.getByText(/已保护原文件/).waitFor();
+ assert.equal(await p.evaluate(()=>saved.books[0].words['broken 123']),'异常');
+ await p.evaluate(()=>shutdown());
+ console.log('PASS 16 scientific terms, custom phrase, restart, export, unknown selection, invalid storage');
  }finally{await b.close();fs.rmSync(dir,{recursive:true,force:true})}
 })().catch(e=>{console.error(e);process.exitCode=1});
