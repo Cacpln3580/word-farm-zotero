@@ -1,5 +1,16 @@
 // Built after src/morphology.js spelling, extras and guesses by build.py.
 const science = {
+ 'heat transfer':['传热','热传递'],'heat flux':['热流密度','热通量'],'thermal conductivity':['热导率','导热系数'],
+ 'nusselt number':['努塞尔数'],'boundary layer':['边界层'],'pressure drop':['压降','压力降'],
+ 'buoyancy-driven':['浮力驱动的'],microchannel:['微通道'],scale:['水垢','尺度'],fouling:['结垢','污垢沉积'],
+ 'fouling resistance':['污垢热阻'],cfd:['计算流体力学'],'finite volume method':['有限体积法'],
+ 'boussinesq approximation':['布辛涅斯克近似'],'heat transfer coefficient':['传热系数'],
+ 'convective heat transfer coefficient':['对流换热系数'],'local convective heat transfer coefficient':['局部对流换热系数'],
+ 'reynolds number':['雷诺数'],'prandtl number':['普朗特数'],'natural convection':['自然对流'],
+ 'forced convection':['强制对流'],'mass flow rate':['质量流量'],'pressure gradient':['压力梯度'],
+ 'heat exchanger':['换热器'],'thermal boundary layer':['热边界层'],'wall shear stress':['壁面剪切应力'],
+ 'finite element method':['有限元法'],'grid independence':['网格无关性'],'mesh refinement':['网格细化'],
+ 'thermal resistance':['热阻'],'computational fluid dynamics':['计算流体力学'],
  sketch:['示意图、草图'], equation:['方程式、等式'], deposit:['沉积物','存款'], 'two-phase':['两相的'],
  flux:['通量'], conduction:['传导'], convection:['对流'], diffusion:['扩散'],
  nanofluid:['纳米流体'], conductivity:['电导率、热导率'], interface:['界面'],
@@ -10,9 +21,10 @@ const science = {
  regression:['回归'], variance:['方差'], coefficient:['系数'], eigenvalue:['特征值']
 };
 function token(text) {
- if(typeof text!=='string'||text.length>100)return '';
- const w=spelling(text).replace(/[‒–−]/g,'-').replace(/^[“‘"'([{<]+|[”’"')\]}>.,;:!?，。]+$/g,'');
- return w.length<=64&&/^[a-z]+(?:['-][a-z]+)*$/.test(w)?w:'';
+ if(typeof text!=='string'||text.length>180)return '';
+ const w=spelling(text).replace(/[‒–—−]/g,'-').replace(/\s*-\s*/g,'-').replace(/\s+/g,' ').replace(/^[“‘"'([{<]+|[”’"')\]}>.,;:!?，。]+$/g,'');
+ const parts=w.split(' ');
+ return w.length<=120&&parts.length<=5&&parts.every(p=>p.length<=64&&/^[a-z]+(?:['-][a-z]+)*$/.test(p))?w:'';
 }
 const visible=new Set(), buckets=new Map(), cards=new WeakMap(), menuID='wordfarm-reader-tools';
 let enabled=false, db, loading, writes=Promise.resolve();
@@ -31,10 +43,14 @@ function lookup(w){
  function read(key){
   try{return entry(key)}catch{failed=true;return null}
  }
+ if(w.includes(' ')){
+  const senses=new Map((Object.hasOwn(science,w)?science[w]:[]).map(x=>[x,'词野科研']));
+  return {rows:[{key:w,ipa:'',senses}],failed:false};
+ }
  const row=read(w);
  const roots=row?.[2]?.length?row[2]:row?.[1]?.length?[]:guesses(w);
  const rows=[];
- for(const key of new Set([...roots,w])){
+ for(const key of new Set(Object.hasOwn(science,w)?[w,...roots]:[...roots,w])){
   if(!token(key))continue;
   const r=w===key?row:read(key);
   const senses=new Map();
@@ -229,7 +245,7 @@ function card(doc,append,word){
  async function loadCard(id,manual){
   root.replaceChildren();root.textContent='读取本机词本…';
   let data;
-  try{await writes;data=view(await library())}catch{root.textContent='词本读取失败，已保护原文件';button(root,'重试',()=>show(manual));return}
+  try{await writes;data=view(await library())}catch{root.textContent='词本读取失败，已保护原文件。请先备份，再从备份恢复词本';button(root,'重试',()=>show(manual));return}
   if(!alive()||id!==request)return;
   root.replaceChildren();
   if(!manual&&!data.auto){button(root,'查词',()=>show(true));return}
@@ -397,7 +413,16 @@ function card(doc,append,word){
 }
 function selection({doc,params,append}){
  const w=token(params?.annotation?.text);
- if(!w){unbind(doc);cards.get(doc)?.remove();cards.delete(doc);return}
+ const phrase=w.includes(' ');
+ const known=phrase&&(Object.hasOwn(science,w)||db&&view(db).books.some(b=>Object.hasOwn(b.words,w)));
+ if(!w||phrase&&!known){unbind(doc);cards.get(doc)?.remove();cards.delete(doc);
+  if(!params?.annotation?.text?.trim?.()){
+   const note=doc.createElementNS('http://www.w3.org/1999/xhtml','div');
+   note.textContent='未取得选区文字';
+   button(note,'手动查词',()=>settings(Zotero.getMainWindow()||doc.defaultView));
+   append(note);
+  }
+  return}
  card(doc,append,w);
  const c=connection;
  if(c&&c.last&&!c.running&&!pendingCount(activeProfile(db))&&Date.now()-c.last>120000){c.last=0;scheduleCloud(0)}
@@ -418,15 +443,15 @@ async function settings(win){
    try{await update(d=>{d.auto=!d.auto});settings(win)}catch{message.textContent='保存失败'}
   });
   const search=line(panel),field=el(search,'input','','background:white;border:1px solid #abc9b9;padding:5px');
-  field.placeholder='手动输入一个英文词';
+  field.placeholder='手动输入一个英文词或短语（最多 5 词）';field.style.minWidth='0';field.style.flex='1';
   const result=el(panel,'div');
   const append=n=>result.replaceChildren(n);append.manual=true;
   const run=button(search,'查词',()=>{
    const w=token(field.value);cards.delete(doc);result.replaceChildren();
-   if(!w){message.textContent='未取得文字，请输入一个英文词';return}
+   if(!w){message.textContent='未取得有效文字，请输入 1–5 个英文词';return}
    message.textContent='';card(doc,append,w);
   });
-  field.onkeydown=e=>{if(e.key==='Enter')run.click()};
+  field.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)run.click()};
   const bottom=line(panel);
   button(bottom,'导出当前词本 TXT',async()=>{
    try{

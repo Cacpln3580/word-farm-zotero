@@ -36,7 +36,7 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual(row['version'], self.version)
         self.assertTrue(row['update_link'].endswith(f'/v{self.version}/{self.package.name}'))
         self.assertTrue(row['update_link'].startswith('https://github.com/Cacpln3580/word-farm-zotero/releases/download/'))
-        self.assertEqual(row['applications']['zotero']['strict_max_version'], '10.*')
+        self.assertEqual(row['applications']['zotero']['strict_max_version'], '11.*')
         self.feed.write_bytes(path.read_bytes())
         with self.assertRaises(ValueError):
             prepare(self.root)
