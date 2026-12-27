@@ -2,7 +2,7 @@
   "name": "word-farm-zotero",
   "private": true,
   "scripts": {
-    "test": "node tests/zotero.cjs"
+    "test": "node tests/zotero.cjs && node tests/cloud.cjs"
   },
   "devDependencies": {
     "playwright": "1.62.1"

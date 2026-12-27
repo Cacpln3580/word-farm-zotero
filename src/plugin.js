@@ -56,6 +56,7 @@ function check(data){
  if(data?.version!==1||!Array.isArray(data.books)||!data.books[data.current]||
   !data.books.every(b=>typeof b.name==='string'&&b.words&&typeof b.words==='object'&&!Array.isArray(b.words)&&
    Object.entries(b.words).every(([k,v])=>token(k)===k&&typeof v==='string')))throw Error('invalid library');
+ checkProfiles(data);
  return data;
 }
 async function library(){
@@ -63,6 +64,8 @@ async function library(){
  if(!loading)loading=(async()=>{
   const {io,path}=storage();
   db=await io.exists(path)?check(await io.readJSON(path)):{version:1,current:0,auto:true,rich:true,books:[{name:'阅读生词',words:{}}]};
+  // Session-only sign-in never reopens a private cache on restart.
+  if(db.active&&!db.remember)delete db.active;
   return db;
  })().finally(()=>loading=null);
  return loading;
@@ -79,13 +82,39 @@ function update(edit){
  writes=task.catch(()=>{});
  return task;
 }
-function add(index,key,zh){
- return update(data=>{
-  const words=data.books[index].words;
-  if(Object.hasOwn(words,key))return false;
+function bookIndex(profile,previous,index){
+ const id=previous.books[index].id;
+ if(!previous.owner)return index;
+ const found=profile.books.findIndex(b=>b.id===id);
+ if(found<0&&previous.books[index].fresh){
+  const matches=profile.books.filter(b=>b.name===previous.books[index].name);
+  if(matches.length===1)return profile.books.indexOf(matches[0]);
+ }
+ if(found<0)throw Error('目标词书已变更，请重新查词');
+ return found;
+}
+async function add(previous,index,key,zh){
+ const result=await editView(previous.owner,p=>{
+  const b=p.books[bookIndex(p,previous,index)];
+  if(Object.hasOwn(b.words,key))return false;
   if(!token(key)||!zh.trim())throw Error();
-  words[key]=zh.trim();
+  b.words[key]=zh.trim();
+  if(previous.owner)b.pending.push(key);
  });
+ if(previous.owner){
+  if(connection)announce(connection,'已存本机，等待同步');
+  scheduleCloud();
+ }
+ return result;
+}
+function invalidateCards(){
+ for(const dispose of [...shortcuts.values()])dispose();
+ for(const ref of visible){
+  const root=ref.deref();
+  if(root){cards.delete(root.ownerDocument);root.remove()}
+ }
+ visible.clear();
+ for(const w of Zotero.getMainWindows())w.document.getElementById(menuID+'-panel')?.remove();
 }
 async function exportBook(book){
  const {io,path}=storage();
@@ -118,39 +147,61 @@ function unbind(doc){
 }
 function bindSave(doc,root){
  unbind(doc);
- const win=doc.defaultView;
- if(!win||!root.isConnected)return;
- const targets=[win];
- const frame=doc.activeElement;
- if(frame?.localName==='iframe'&&frame.contentWindow)targets.push(frame.contentWindow);
+ if(!root.isConnected)return;
+ const targets=[];
+ let observer;
+ // Some reader compartments expose DOM nodes but restrict Window APIs.
+ // A missing frame or observer must not cancel the card or other listeners.
+ function listen(target){
+  if(!target)return;
+  target.addEventListener('keydown',keydown,true);
+  targets.push(target);
+ }
  function keydown(e){
-  if(!enabled||!root.isConnected||cards.get(doc)!==root){unbind(doc);return}
+  if(!enabled||!root.isConnected||cards.get(doc)!==root){dispose();return}
   if(e.key!=='Enter'||e.defaultPrevented||e.repeat||e.isComposing||e.keyCode===229||
      e.altKey||e.ctrlKey||e.metaKey||e.shiftKey||doc.hidden)return;
   // Let native buttons, annotation editors and other plugins handle their keys.
   const target=e.target;
   if(target?.isContentEditable||target?.closest?.('input,textarea,select,button,summary,a[href],[role="button"],[role="menuitem"],[role="textbox"],[role="combobox"],[contenteditable="true"]'))return;
   const save=root.querySelector('[data-wf-save]');
-  if(!save||save.disabled||!root.getClientRects().length||win.getComputedStyle(root).visibility!=='visible')return;
+  if(!save||save.disabled||!root.getClientRects().length||root.checkVisibility?.({visibilityProperty:true})===false)return;
   e.preventDefault();
   e.stopPropagation();
   save.click();
  }
  function dispose(){
+  if(shortcuts.get(doc)!==dispose)return;
   shortcuts.delete(doc);
-  observer.disconnect();
-  win.removeEventListener('pagehide',dispose);
+  try{observer?.disconnect()}catch{/* Reader already closed */}
   for(const target of targets){
-   try{target.removeEventListener('keydown',keydown,true)}catch{/* Frame already closed */}
+   try{
+    target.removeEventListener('keydown',keydown,true);
+    target.removeEventListener('pagehide',dispose);
+   }catch{/* Frame already closed */}
   }
  }
- // Observe only the popup's parent chain, not the changing PDF text layer.
- const observer=new win.MutationObserver(()=>{if(!root.isConnected)dispose()});
- for(let n=root.parentNode;n;n=n.parentNode)observer.observe(n,{childList:true});
+ try{
+  const win=doc.defaultView;
+  if(!win)return; // Detached or synthetic document
+  listen(win);
+ }catch{/* Fall back to the reader document */}
+ if(!targets.length)try{listen(doc)}catch{/* Click-only card */}
+ try{
+  const frame=doc.activeElement;
+  if(frame?.localName==='iframe')listen(frame.contentWindow);
+ }catch{/* The focused PDF frame may be inaccessible */}
+ if(!targets.length)return;
  shortcuts.set(doc,dispose);
- win.addEventListener('pagehide',dispose);
- for(const target of targets){
-  try{target.addEventListener('keydown',keydown,true)}catch{/* Inaccessible embedded view */}
+ try{targets[0].addEventListener('pagehide',dispose)}catch{/* Optional cleanup */}
+ // Observe just the menu's parent chain. Without an observer, cleanup also
+ // runs on the next selection, a detached card's next key, pagehide or shutdown.
+ try{
+  observer=new doc.defaultView.MutationObserver(()=>{if(!root.isConnected)dispose()});
+  for(let n=root.parentNode;n;n=n.parentNode)observer.observe(n,{childList:true});
+ }catch{
+  try{observer?.disconnect()}catch{/* Partial registration */}
+  observer=null;
  }
 }
 function card(doc,append,word){
@@ -163,15 +214,22 @@ function card(doc,append,word){
  for(const type of ['mousedown','pointerdown','click','keydown'])root.addEventListener(type,e=>{if(e.key!=='Escape')e.stopPropagation()});
  for(const ref of visible)if(!ref.deref()?.isConnected)visible.delete(ref);
  visible.add(new WeakRef(root));
+ root.textContent=word+' …';
  append(root);
- if(!append.manual)bindSave(doc,root);
  let request=0;
  const alive=()=>enabled&&cards.get(doc)===root;
- async function show(manual=false){
+ function show(manual=false){
   const id=++request;
+  loadCard(id,manual).catch(()=>{
+   if(!alive()||id!==request)return;
+   root.textContent=word+' · 词卡加载失败';
+   button(root,'重试',()=>show(true));
+  });
+ }
+ async function loadCard(id,manual){
   root.replaceChildren();root.textContent='读取本机词本…';
   let data;
-  try{await writes;data=await library()}catch{root.textContent='词本读取失败，已保护原文件';button(root,'重试',()=>show(manual));return}
+  try{await writes;data=view(await library())}catch{root.textContent='词本读取失败，已保护原文件';button(root,'重试',()=>show(manual));return}
   if(!alive()||id!==request)return;
   root.replaceChildren();
   if(!manual&&!data.auto){button(root,'查词',()=>show(true));return}
@@ -180,6 +238,14 @@ function card(doc,append,word){
   let index=data.current,choice=rows.findIndex(r=>Object.hasOwn(data.books[index].words,r.key));
   function draw(){
    if(!alive()||id!==request)return;
+   try{render()}catch{
+    // Text-only fallback keeps the lookup useful if a host control fails.
+    const entry=rows.find(row=>row.senses.size);
+    root.textContent=word+' · '+(entry?[...entry.senses.keys()].join(' / '):'暂无释义');
+    button(root,'重试词卡',()=>show(true));
+   }
+  }
+  function render(){
    root.replaceChildren();
    const book=data.books[index],r=rows[choice],key=r.key;
    const old=Object.hasOwn(book.words,key)?book.words[key]:'';
@@ -227,9 +293,9 @@ function card(doc,append,word){
     const selected=books.selectedIndex;
     changing=true;books.disabled=true;save.disabled=true;
     try{
-     data=await update(d=>{
-      if(name&&!d.books.some(b=>b.name===name))d.books.push({name,words:{}});
-      d.current=name?d.books.findIndex(b=>b.name===name):selected;
+     data=await editView(data.owner,d=>{
+      if(name&&!d.books.some(b=>b.name===name))d.books.push(data.owner?freshBook(name):{name,words:{}});
+      d.current=name?d.books.findIndex(b=>b.name===name):bookIndex(d,data,selected);
      });
      index=data.current;draw();
     }catch{
@@ -241,11 +307,14 @@ function card(doc,append,word){
    const save=button(bottom,'收藏',async()=>{
     if(saving||changing||save.disabled)return;
     saving=true;save.disabled=true;books.disabled=true;
-    try{data=await add(index,key,input.value);draw()}
-    catch{saving=false;books.disabled=false;refresh();status.textContent='保存失败，请重试'}
+    try{
+     const next=await add(data,index,key,input.value);
+     index=bookIndex(next,data,index);data=next;draw();
+    }
+    catch{saving=false;books.disabled=false;refresh();status.textContent='保存失败，请重新划词重试'}
    });
    save.setAttribute('data-wf-save','');
-   if(!append.manual)save.title='按 Enter 收藏当前义项';
+   if(!append.manual&&shortcuts.has(doc))save.title='按 Enter 收藏当前义项';
    save.style.background=old?'#edf6ef':'#296348';
    save.style.color=old?'#234538':'#fff';
    const status=el(root,'div','','font-size:11px;color:#426553');
@@ -256,7 +325,7 @@ function card(doc,append,word){
     const previous=rich;
     rich=!rich;toggle.disabled=true;renderMode();
     const wanted=rich;
-    try{data=await update(d=>{d.rich=wanted})}
+    try{await editView(data.owner,(_,d)=>{d.rich=wanted});data={...data,rich:wanted}}
     catch{rich=previous;renderMode();status.textContent='显示偏好保存失败，请重试'}
     finally{toggle.disabled=false}
    });
@@ -301,36 +370,50 @@ function card(doc,append,word){
     });
     save.disabled=changing||saving||!!old||!valid;
     save.textContent=old?'已收藏':'收藏';
-    if(!append.manual&&!old){
+    if(!append.manual&&shortcuts.has(doc)&&!old){
      const hint=el(save,'span',' ↵','margin-left:3px;opacity:.88');
      hint.setAttribute('aria-hidden','true');
     }
     save.setAttribute('aria-label',old?'已收藏':'收藏');
-    status.textContent=!valid?'请填中文释义（最多 300 字）':old?(old===input.value?'已收进'+book.name+' · 仅本机':'原义已保留，请换本另存'):'';
+    status.removeAttribute('data-wf-state');
+    status.textContent=!valid?'请填中文释义（最多 300 字）':old?'原义已保留，请换本另存':'';
+    if(old&&old===input.value){
+     const prefix='已收进'+book.name;
+     status.setAttribute('data-wf-state',prefix);
+     status.textContent=prefix+' · '+syncLabel();
+    }
    }
    input.oninput=refresh;renderMode();
   }
   choice=Math.max(0,choice);draw();
  }
  cards.get(doc)?.remove();cards.set(doc,root);
- void show(append.manual);
+ // Schedule the lookup first. Shortcut setup is optional and may throw
+ // across Zotero sandbox boundaries. Never let it abort the popup callback.
+ show(append.manual);
+ if(!append.manual){
+  try{bindSave(doc,root)}catch{unbind(doc)}
+ }
 }
 function selection({doc,params,append}){
  const w=token(params?.annotation?.text);
  if(!w){unbind(doc);cards.get(doc)?.remove();cards.delete(doc);return}
  card(doc,append,w);
+ const c=connection;
+ if(c&&c.last&&!c.running&&!pendingCount(activeProfile(db))&&Date.now()-c.last>120000){c.last=0;scheduleCloud(0)}
 }
 async function settings(win){
  const doc=win.document;
  doc.getElementById(menuID+'-panel')?.remove();
- const panel=el(doc.documentElement,'div','','position:fixed;right:20px;top:55px;z-index:2147483647;background:#fafbf4;color:#234538;font:14px system-ui;border-radius:12px;padding:12px;box-shadow:0 4px 28px #0004');
+ const panel=el(doc.documentElement,'div','','position:fixed;right:20px;top:55px;z-index:2147483647;background:#fafbf4;color:#234538;font:14px/1.5 system-ui;width:min(335px,88vw);box-sizing:border-box;max-height:80vh;overflow:auto;border-radius:12px;padding:12px;box-shadow:0 4px 28px #0004');
  panel.id=menuID+'-panel';
  const title=line(panel);
- el(title,'strong','词野 · 本机词本','flex:1');
+ el(title,'strong','词野 · 查词与词本','flex:1');
  button(title,'关闭',()=>{cards.delete(doc);panel.remove()});
  const message=el(panel,'small');
  try{
-  let data=await library();
+  let data=view(await library());
+  if(!panel.isConnected)return;
   button(panel,'自动查词 · '+(data.auto?'开':'关'),async()=>{
    try{await update(d=>{d.auto=!d.auto});settings(win)}catch{message.textContent='保存失败'}
   });
@@ -347,13 +430,14 @@ async function settings(win){
   const bottom=line(panel);
   button(bottom,'导出当前词本 TXT',async()=>{
    try{
-    const book=db.books[db.current];
+    const p=activeProfile(db),book=p.books[p.current];
     if(!Object.keys(book.words).length){message.textContent=book.name+' 为空';return}
     await exportBook(book);message.textContent='已导出 '+book.name;
    }catch{message.textContent='导出或打开文件夹失败'}
   });
   button(bottom,'刷新',()=>settings(win));
   el(panel,'small','当前本 · '+data.books[data.current].name+'（查词后可切换）');
+  cloudPanel(win,panel,data);
   field.focus();
  }catch{message.textContent='读取失败，请先备份配置目录中的词本'}
 }
@@ -372,9 +456,13 @@ async function startup({id}){
  enabled=true;
  Zotero.Reader.registerEventListener('renderTextSelectionPopup',selection,id);
  for(const win of Zotero.getMainWindows())onMainWindowLoad({window:win});
+ try{Services.obs.addObserver(onlineObserver,'network:offline-status-changed')}catch{}
+ void startCloud().catch(()=>{});
+
 }
 async function shutdown(){
- enabled=false;
+ enabled=false;stopCloud();
+ try{Services.obs.removeObserver(onlineObserver,'network:offline-status-changed')}catch{}
  for(const dispose of [...shortcuts.values()])dispose();
  for(const ref of visible)ref.deref()?.remove();
  visible.clear();

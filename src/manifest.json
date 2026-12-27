@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "词野 · 科研阅读",
-  "version": "0.1.5",
-  "description": "在 Zotero 阅读器的选区菜单中离线查词，收藏到本机词本。",
+  "version": "0.2.0",
+  "description": "在 Zotero 阅读器的选区菜单中离线查词，支持本机收藏及可选的词野账号词书同步。",
   "applications": {
     "zotero": {
       "id": "reader@word-farm.local",
